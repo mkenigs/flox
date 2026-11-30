@@ -355,7 +355,7 @@ def publish(repo, number, head, slug, conclusion, reason):
     )
 
     def summary(job_url):
-        return f"PR #{number} at `{head}`\n\n{reason}\n\n[Open the decision job log]({job_url})"
+        return f"PR #{number} at `{head}`\n\n{reason}\n\n[Open the decision job log on main]({job_url})"
 
     title = {
         # TODO: Give pending Claude assessments and required independent reviews distinct titles.

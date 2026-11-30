@@ -293,7 +293,7 @@ class EvidenceTest(unittest.TestCase):
             "details_url": job,
             "output": {
                 "title": "Awaiting owner approval",
-                "summary": f"PR #1 at `head`\n\n{reason}\n\n[Open the decision job log]({job})",
+                "summary": f"PR #1 at `head`\n\n{reason}\n\n[Open the decision job log on main]({job})",
             },
         }
         with patch.object(
@@ -358,8 +358,23 @@ class EvidenceTest(unittest.TestCase):
         for (_, payload), job in zip(writes, (first_job, next_job), strict=True):
             self.assertEqual(payload["details_url"], job)
             self.assertIn(
-                f"[Open the decision job log]({job})", payload["output"]["summary"]
+                f"[Open the decision job log on main]({job})", payload["output"]["summary"]
             )
+
+        # A check published during the PR-job pilot moves to the main job
+        # even when the reason and conclusion are identical.
+        checks[-1]["details_url"] = first_job
+        checks[-1]["output"]["summary"] = (
+            f"PR #1 at `head`\n\nOwner approved\n\n[Open the decision job log]({first_job})"
+        )
+        with (
+            patch.dict(os.environ, DECISION_JOB_URL=next_job),
+            patch.object(gate, "api", side_effect=api),
+        ):
+            gate.publish(*args, "success", "Owner approved")
+        self.assertEqual(len(writes), 3)
+        self.assertEqual(writes[-1][0], "repos/org/repo/check-runs/7")
+        self.assertEqual(checks[-1]["details_url"], next_job)
 
         # Existing checks from before job links were added are updated in place.
         checks[-1]["output"]["summary"] = "PR #1 at `head`\n\nOwner approved"
