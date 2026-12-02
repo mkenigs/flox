@@ -9,6 +9,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  policy-tests:
+    name: Review policy tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Check for changes under .github/scripts
+        id: scripts
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if git diff --no-renames --quiet "$BASE_SHA...$HEAD_SHA" -- .github/scripts/; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          else
+            difference=$?
+            [[ "$difference" == 1 ]] || exit "$difference"
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Test review policy scripts
+        if: steps.scripts.outputs.changed == 'true'
+        run: python3 -m unittest discover -s .github/scripts
+
   risk-eval:
     name: "Flox risk eval"
     if: ${{ github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
@@ -23,6 +53,7 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-latest
     needs:
+      - "policy-tests"
       - "risk-eval"
     steps:
       - name: "Check required jobs"
