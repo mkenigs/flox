@@ -142,8 +142,18 @@ def assessment(repo, number, head, base):
         or root["user"]["login"] != "github-actions[bot]"
         or root["original_commit_id"] != head
         or root["body"] != expected_body
-        or root["created_at"] != root["updated_at"]
     ):
+        return None
+
+    # GitHub can update review comment metadata without editing the comment.
+    node = api(
+        "graphql",
+        payload={
+            "query": "query($id: ID!) { node(id: $id) { ... on PullRequestReviewComment { lastEditedAt } } }",
+            "variables": {"id": root["node_id"]},
+        },
+    )["data"]["node"]
+    if node is None or node["lastEditedAt"] is not None:
         return None
 
     endorsers = set()

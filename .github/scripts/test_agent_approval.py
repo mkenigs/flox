@@ -252,8 +252,9 @@ class EvidenceTest(unittest.TestCase):
         root = {
             "user": {"login": "github-actions[bot]", "type": "Bot"},
             "id": 10,
+            "node_id": "root-node",
             "created_at": "now",
-            "updated_at": "now",
+            "updated_at": "later",
             "original_commit_id": "head",
             "subject_type": "file",
             "body": gate.assessment_body(result, "head", 7, 2, "url"),
@@ -268,7 +269,12 @@ class EvidenceTest(unittest.TestCase):
         comments = [other, root, vote]
         artifact = {"id": 3, "expired": False, "size_in_bytes": 512}
 
-        def api(path):
+        edit_metadata = {"lastEditedAt": None}
+
+        def api(path, *, payload=None):
+            if path == "graphql":
+                self.assertEqual(payload["variables"]["id"], root["node_id"])
+                return {"data": {"node": edit_metadata}}
             if "workflows/" in path:
                 return {"workflow_runs": [run]}
             if path.endswith(f"/artifacts?name=assessment-1-{run['run_attempt']}"):
@@ -323,11 +329,12 @@ class EvidenceTest(unittest.TestCase):
                 {"user": {"login": "someone-else"}},
                 {"in_reply_to_id": 9},
                 {"body": "edited"},
-                {"updated_at": "later"},
                 {"subject_type": "line"},
             ]:
                 with self.subTest(change=change), patch.dict(root, change):
                     self.assertIsNone(read())
+            with patch.dict(edit_metadata, lastEditedAt="later"):
+                self.assertIsNone(read())
             with patch.dict(run, run_attempt=3):
                 self.assertIsNone(read())
             with patch.dict(run, conclusion="failure"):
