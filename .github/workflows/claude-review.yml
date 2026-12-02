@@ -87,7 +87,7 @@ jobs:
 
             Review the PR's full diff with `git diff ${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }} --`.
             Use the reviewing-flox-changes skill at
-            .agents/skills/reviewing-flox-changes/SKILL.md from the checked-out base, including for delegated reviews.
+            .agents/skills/reviewing-flox-changes/SKILL.md.
 
             Use `gh pr view ${{ github.event.pull_request.number }}` for PR context and `git fetch` for additional history as needed.
 
@@ -100,7 +100,8 @@ jobs:
               If there are no issues, say specifically what you reviewed and
               verified rather than a bare "no issues found".
             - Append this feedback request to each inline finding only:
-              "Reply in this thread with +1 if this finding was helpful or -1 if it was unhelpful."
+              "React with 👍 or 👎 if this was helpful or not to help build
+              an eval data set."
             - Use .agents/skills/assessing-pr-risk/SKILL.md for the structured risk and rationale
               (at most 2000 characters). Report the highest finding severity, or none if there are no findings.
 
