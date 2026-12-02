@@ -334,6 +334,9 @@ impl CoreEnvironment<ReadOnly> {
         let manifest = self.manifest_without_migrating()?;
         let lockfile = self.ensure_locked(flox)?.into();
         let migrated = manifest.migrate(Some(&lockfile))?;
+        if migrated.original_schema() != KnownSchemaVersion::latest() {
+            migrated.as_writable().write_to_file(self.manifest_path())?;
+        }
         Ok(migrated)
     }
 
