@@ -110,15 +110,21 @@ class ApprovalTest(unittest.TestCase):
         self.api.assert_called_once()
 
     def test_blockers_override_endorsement(self):
-        for risk, severity in [
-            ("low", "important"),
-            ("low", "critical"),
-            ("medium", "none"),
-            ("high", "none"),
+        for risk, severity, reason in [
+            ("low", "important", "Important review finding blocks bot approval"),
+            ("low", "critical", "Critical review finding blocks bot approval"),
+            ("medium", "none", "Medium merge risk blocks bot approval"),
+            ("high", "minor", "High merge risk blocks bot approval"),
+            ("high", "critical", "Critical review finding blocks bot approval"),
         ]:
             with self.subTest(risk=risk, severity=severity):
                 self.assessment.return_value = risk, severity, self.endorsers
-                self.assertFalse(self.allowed())
+                self.assertEqual(
+                    gate.evaluate(
+                        "repos/org/repo", self.pr, self.owners, "app[bot]", self.reviews
+                    ),
+                    (False, reason),
+                )
         self.assessment.return_value = "low", "minor", self.endorsers
         self.reviews.append(review("maintainer", "CHANGES_REQUESTED"))
         self.assertFalse(self.allowed())
