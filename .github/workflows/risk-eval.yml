@@ -1,0 +1,94 @@
+name: Flox risk eval
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+  # The existing CI starts on each merge group. Its notification lets us
+  # evaluate the queued revision with the workflow and labels from main.
+  workflow_run:
+    workflows: [CI]
+    branches: ['gh-readonly-queue/main/**']
+    types: [requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  statuses: write
+
+jobs:
+  evaluate:
+    if: |
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'merge_group')
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    concurrency:
+      group: risk-eval-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.sha }}
+      cancel-in-progress: false
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+      CANDIDATE: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.sha }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+    steps:
+      - name: Mark the candidate pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --silent "repos/$GITHUB_REPOSITORY/statuses/$CANDIDATE" \
+            -f context='Flox risk eval' -f state=pending -f target_url="$RUN_URL"
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ env.BASE_SHA }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Check whether review policy or eval files changed
+        id: scope
+        run: |
+          git fetch --no-tags origin "$CANDIDATE"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          elif git diff --no-renames --quiet "$BASE_SHA...$CANDIDATE" -- \
+            .agents/skills/assessing-pr-risk .github/workflows/claude-review.yml \
+            .github/workflows/risk-eval.yml .github/risk-eval .github/scripts/{risk_eval,risk_eval_git,test_risk_eval}.py; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          else
+            difference=$?
+            [[ "$difference" == 1 ]] || exit "$difference"
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install the eval dependencies
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/risk-cli" @anthropic-ai/claude-code@2.1.332
+          echo "$RUNNER_TEMP/risk-cli/node_modules/.bin" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/risk-python"
+          "$RUNNER_TEMP/risk-python/bin/pip" install PyYAML==6.0.3 mcp==1.26.0
+
+      - name: Score every benchmark PR
+        if: steps.scope.outputs.run == 'true'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: '"$RUNNER_TEMP/risk-python/bin/python" .github/scripts/risk_eval.py "$CANDIDATE"'
+
+      - name: Publish the result on the candidate
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+          EVALUATED: ${{ steps.scope.outputs.run }}
+        run: |
+          description='Eval did not complete or a risk band differed'
+          if [[ "$RESULT" == success ]]; then
+            if [[ "$EVALUATED" == true ]]; then
+              description='All expected risk bands matched'
+            else
+              description='No review policy or eval changes'
+            fi
+          fi
+          gh api --silent "repos/$GITHUB_REPOSITORY/statuses/$CANDIDATE" \
+            -f context='Flox risk eval' -f state="$RESULT" -f description="$description" -f target_url="$RUN_URL"

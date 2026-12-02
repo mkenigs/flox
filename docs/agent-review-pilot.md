@@ -40,3 +40,9 @@ AND no reviewer has manually dismissed the bot’s approval on this head
 ```
 
 The script submits an approving GitHub review when eligible and withdraws its approval when eligibility is lost. The `flox-review[bot] decision` check links to the Actions log on `main`. It shows success for bot approval, neutral when the bot withholds approval, and failure on an evaluation error. GitHub counts eligible human reviews independently.
+
+## Risk eval and rollout
+
+`Flox risk eval` is a new CI job that runs the proposed risk assessment on seven historical PRs when the risk policy, review workflow, or eval files change. Claude can inspect each PR’s base and head commits. The job passes only if all seven risk bands match the withheld human labels. [Eval workflow](../.github/workflows/risk-eval.yml) · [Benchmark cases](../.github/risk-eval/cases.json)
+
+Rollout includes exercising the updated workflows on the fork, configuring the approval App on `flox/flox`, and verifying that GitHub counts its review and permits the app to withdraw it. Existing PRs need a review run using the updated workflow to produce the comment ID. [CI workflow](../.github/workflows/ci.yml) · [Approval tests](../.github/scripts/test_agent_approval.py) · [Eval tests](../.github/scripts/test_risk_eval.py) · [Setup](../CONTRIBUTING.md#agent-review)

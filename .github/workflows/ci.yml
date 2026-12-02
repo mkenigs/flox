@@ -102,8 +102,8 @@ jobs:
           # would force that back out as on-demand tree fetches.
           filter: "blob:none"
 
-      - name: "Test agent approval policy"
-        run: python3 -m unittest discover -s .github/scripts -p test_agent_approval.py
+      - name: "Test agent approval and risk eval policies"
+        run: python3 -m unittest discover -s .github/scripts
 
       - name: "Verify the classifier"
         # Canary, not a test suite: a pull request that widens the allowlist

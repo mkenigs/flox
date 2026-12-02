@@ -622,3 +622,19 @@ Withdrawing the only endorsement withdraws the app's approval. The
 to its workflow log. The check stays neutral when the app withholds approval,
 even if GitHub has counted an approving human review.
 Evaluation and publishing errors are visible in GitHub Actions.
+
+#### Enabling agent review
+
+1. Install a dedicated GitHub App on `flox/flox` with repository **Actions**
+   and **Contents** read and **Pull requests** and **Checks** write.
+2. Set `AGENT_REVIEW_PRIVATE_KEY` as an Actions repository secret and
+   `AGENT_REVIEW_APP_ID` as a repository variable.
+3. Test a new push, an endorsement and withdrawal with the existing review
+   protections in place. Verify GitHub counts the app's approving review and
+   permits it to dismiss that review under the branch's dismissal rules.
+4. For merge enforcement, require an approving review and dismiss stale
+   approvals on new commits. Keep the diagnostic check optional. Remove
+   the old **Flox owner review** required status after configuring review
+   protection. GitHub's approval count accepts any eligible reviewer. The
+   custom ownership file governs the app's decisions. Keep native code-owner
+   protection wherever human ownership must be enforced by GitHub.
