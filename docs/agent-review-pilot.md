@@ -25,7 +25,7 @@ The approval workflow reads the same owner file for every path. GitHub’s nativ
 
 The **Flox agent approval** Actions workflow runs on `main` and authenticates as the **`flox-review` GitHub App**. It reads Claude’s assessment from `assessment.json` and owner ratings from the risk assessment thread identified in that file. [Approval workflow](../.github/workflows/agent-approval.yml) · [Approval script](../.github/scripts/agent_approval.py)
 
-For an open PR targeting `main`, bot approval requires every condition below. The decision check reports the first unmet condition in this order. Risk and finding severity share one message that shows both values.
+For an open PR targeting `main`, bot approval requires every condition below. The decision check title gives the exact reason for the outcome. When the bot withholds approval, the title gives the first unmet condition in this order. Risk and finding severity share one message that shows both values.
 
 ```text
     PR is ready for review

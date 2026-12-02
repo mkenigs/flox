@@ -274,34 +274,29 @@ def publish(repo, number, head, slug, conclusion, reason):
         None,
     )
 
-    def summary(job_url):
-        return f"PR #{number} at `{head}`\n\n{reason}\n\n[Open the decision job log on main]({job_url})"
+    def summary(job_url, *, legacy=False):
+        link = f"[Open the decision job log on main]({job_url})"
+        parts = [f"PR #{number} at `{head}`", link]
+        if legacy:
+            parts.insert(1, reason)
+        return "\n\n".join(parts)
 
-    title = {
-        # TODO: Distinguish pending assessments from ineligible changes.
-        "neutral": "No bot approval",
-        "success": "Bot approved",
-        "failure": "Unable to evaluate bot approval",
-    }[conclusion]
-    if reason == AWAITING_ENDORSEMENT:
-        title = "Awaiting owner risk rating"
-
-    if (
-        existing
-        and existing["conclusion"] == conclusion
-        and existing["output"]["summary"] == summary(existing["details_url"])
-    ):
-        if existing["name"] == CHECK_NAME and existing["output"]["title"] == title:
-            return
-        # A display-only change keeps the log from the job that made the decision.
-        job_url = existing["details_url"]
-    else:
-        job_url = os.environ["DECISION_JOB_URL"]
+    job_url = os.environ["DECISION_JOB_URL"]
+    if existing and existing["conclusion"] == conclusion:
+        previous_url = existing["details_url"]
+        previous = existing["output"]
+        if previous["title"] == reason and previous["summary"] == summary(previous_url):
+            if existing["name"] == CHECK_NAME:
+                return
+            job_url = previous_url
+        elif previous["summary"] == summary(previous_url, legacy=True):
+            # Moving the same decision from the summary to the title keeps its log.
+            job_url = previous_url
     payload = {
         "name": CHECK_NAME,
         "status": "completed",
         "conclusion": conclusion,
-        "output": {"title": title, "summary": summary(job_url)},
+        "output": {"title": reason, "summary": summary(job_url)},
         "details_url": job_url,
     }
     if existing:

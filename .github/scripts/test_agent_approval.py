@@ -391,9 +391,10 @@ class EvidenceTest(unittest.TestCase):
                 "summary": f"PR #1 at `head`\n\n{reason}\n\n[Open the decision job log on main]({job})",
             },
         }
-        with patch.object(
-            gate, "api", side_effect=[[{"check_runs": [check]}], {}]
-        ) as api:
+        with (
+            patch.dict(os.environ, DECISION_JOB_URL="new-job"),
+            patch.object(gate, "api", side_effect=[[{"check_runs": [check]}], {}]) as api,
+        ):
             gate.publish("repos/org/repo", 1, "head", "app", "neutral", reason)
         self.assertNotIn("check_name=", api.call_args_list[0].args[0])
         self.assertEqual(api.call_args.args, ("repos/org/repo/check-runs/7",))
@@ -405,8 +406,8 @@ class EvidenceTest(unittest.TestCase):
                 "status": "completed",
                 "conclusion": "neutral",
                 "output": {
-                    **check["output"],
-                    "title": "Awaiting owner risk rating",
+                    "title": reason,
+                    "summary": f"PR #1 at `head`\n\n[Open the decision job log on main]({job})",
                 },
                 "details_url": job,
             },
@@ -442,15 +443,21 @@ class EvidenceTest(unittest.TestCase):
             gate.publish(*args, "neutral", "Awaiting approval")
             os.environ["DECISION_JOB_URL"] = next_job
             gate.publish(*args, "neutral", "Awaiting approval")
+            gate.publish(*args, "neutral", "A reviewer requested changes")
             gate.publish(*args, "success", "Owner approved")
         self.assertEqual(
             [path for path, _ in writes],
-            ["repos/org/repo/check-runs", "repos/org/repo/check-runs/7"],
+            ["repos/org/repo/check-runs", "repos/org/repo/check-runs/7", "repos/org/repo/check-runs/7"],
         )
-        self.assertEqual(writes[0][1]["conclusion"], "neutral")
-        self.assertEqual(writes[0][1]["output"]["title"], "No bot approval")
-        self.assertEqual(writes[1][1]["conclusion"], "success")
-        for (_, payload), job in zip(writes, (first_job, next_job), strict=True):
+        self.assertEqual(
+            [(p["conclusion"], p["output"]["title"]) for _, p in writes],
+            [
+                ("neutral", "Awaiting approval"),
+                ("neutral", "A reviewer requested changes"),
+                ("success", "Owner approved"),
+            ],
+        )
+        for (_, payload), job in zip(writes, (first_job, next_job, next_job), strict=True):
             self.assertEqual(payload["details_url"], job)
             self.assertIn(
                 f"[Open the decision job log on main]({job})",
@@ -468,7 +475,7 @@ class EvidenceTest(unittest.TestCase):
             patch.object(gate, "api", side_effect=api),
         ):
             gate.publish(*args, "success", "Owner approved")
-        self.assertEqual(len(writes), 3)
+        self.assertEqual(len(writes), 4)
         self.assertEqual(writes[-1][0], "repos/org/repo/check-runs/7")
         self.assertEqual(checks[-1]["details_url"], next_job)
 
