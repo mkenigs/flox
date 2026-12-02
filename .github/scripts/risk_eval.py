@@ -1,4 +1,4 @@
-"""Run the trusted risk benchmark against a candidate Git revision."""
+"""Compare candidate risk assessments with withheld human ratings for historical PRs."""
 
 import argparse
 import json
