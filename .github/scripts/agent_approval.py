@@ -196,11 +196,10 @@ def evaluate(repo, pr, owners, bot, reviews):
     if result is None:
         return False, "Awaiting a completed Claude assessment for the current changes"
     risk, severity, endorsers = result
-    if risk != "low" or severity not in ("none", "minor"):
-        return (
-            False,
-            f"Ineligible for bot approval (risk: {risk}, highest finding: {severity})",
-        )
+    if severity not in ("none", "minor"):
+        return False, f"{severity.capitalize()} review finding blocks bot approval"
+    if risk != "low":
+        return False, f"{risk.capitalize()} merge risk blocks bot approval"
     if owners.isdisjoint(endorsers):
         return False, AWAITING_ENDORSEMENT
     dismissed = {
