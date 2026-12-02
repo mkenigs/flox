@@ -1,6 +1,5 @@
 """Reconcile main's PRs from the trusted default-branch workflow."""
 
-import functools
 import io
 import json
 import os
@@ -11,7 +10,7 @@ import zipfile
 from pathlib import Path
 
 CHECK_NAME = "flox-review[bot] decision"
-AWAITING_ENDORSEMENT = "Awaiting an owner's +1 reply in the risk assessment thread"
+AWAITING_ENDORSEMENT = "Awaiting an owner's low risk rating in the assessment thread"
 POLICY = Path(".github/flox-bot-codeowners")
 
 
@@ -39,68 +38,45 @@ def pages(path):
     return [item for page in api(path, paginate=True) for item in page]
 
 
-def owner_rules(contents, org):
-    rules = []
-    for line in contents.splitlines():
-        fields = line.partition("#")[0].split()
-        if not fields:
-            continue
-        pattern, *owners = fields
-        if pattern != "*" and not re.fullmatch(r"/[\w./-]+/", pattern):
-            raise ValueError(f"Unsupported ownership pattern {pattern}")
-        if not owners or not all(
-            re.fullmatch(rf"@(?:{re.escape(org)}/[\w-]+|[A-Za-z0-9-]+)", o)
-            for o in owners
-        ):
-            raise ValueError(f"Expected users or repository teams for {pattern}")
-        rules.append((pattern, frozenset(o.removeprefix("@") for o in owners)))
-    return rules
+def read_owners(contents):
+    handles = contents.split()
+    if not handles or not all(re.fullmatch(r"@[A-Za-z0-9-]+", h) for h in handles):
+        raise ValueError("Expected a list of GitHub user handles")
+    return {handle[1:].lower() for handle in handles}
 
 
-def coverage(paths, rules):
-    required = set()
-    for path in paths:
-        for pattern, teams in reversed(rules):
-            if pattern == "*" or path.startswith(pattern[1:]):
-                required.add(teams)
-                break
-        else:
-            raise ValueError(f"No owners for {path!r}")
-    if not required:
-        raise ValueError("Empty file list")
-    return required
-
-
-@functools.cache
-def members(org, team):
-    return {
-        u["login"]
-        for u in pages(f"orgs/{org}/teams/{team}/members?per_page=100")
-        if u["type"] == "User"
-    }
-
-
-def review_votes(reviews, head):
-    # COMMENTED reviews leave an existing vote in effect.
-    latest = {}
+def outstanding_change_requests(reviews):
+    objections = set()
     for review in reviews:
-        if review["user"]["type"] == "User" and review["state"] in {
-            "APPROVED",
-            "CHANGES_REQUESTED",
-            "DISMISSED",
-        }:
-            latest[review["user"]["login"]] = review
+        login = review["user"]["login"].lower()
+        if review["state"] == "CHANGES_REQUESTED":
+            objections.add(login)
+        elif review["state"] in {"APPROVED", "DISMISSED"}:
+            objections.discard(login)
+    return objections
+
+
+def assessment_body(result, head, run_id, attempt, run_url):
+    risk, severity, reason = (
+        result[k] for k in ("risk", "highest_severity", "rationale")
+    )
+    if (
+        risk not in ("low", "medium", "high")
+        or severity not in ("none", "minor", "important", "critical")
+        or not isinstance(reason, str)
+        or not 0 < len(reason.strip()) <= 2000
+    ):
+        raise ValueError("Invalid assessment")
     return (
-        {
-            login
-            for login, r in latest.items()
-            if r["state"] == "APPROVED" and r["commit_id"] == head
-        },
-        {login for login, r in latest.items() if r["state"] == "CHANGES_REQUESTED"},
+        f"**Claude risk assessment · {risk}**\n\n{reason}\n\nHighest finding severity: {severity}.\n\n"
+        f"Reviewed {head} · [review run {run_id}, attempt {attempt}]"
+        f"({run_url}/attempts/{attempt})\n\n"
+        "Reply with exactly `low`, `medium`, or `high` on the first line. "
+        "You can explain your rating on a following line."
     )
 
 
-def assessment(repo, number, head, base, bot, anchor, comments):
+def assessment(repo, number, head, base):
     runs = api(
         f"{repo}/actions/workflows/claude-review.yml/runs"
         f"?head_sha={head}&event=pull_request&per_page=100"
@@ -150,108 +126,63 @@ def assessment(repo, number, head, base, bot, anchor, comments):
         if merge_base(original_base) != merge_base(base):
             return None
 
-    risk, severity, reason = (
-        result[k] for k in ("risk", "highest_severity", "rationale")
+    comment_id = result.get("risk_comment_id")
+    if type(comment_id) is not int or comment_id <= 0:
+        return None
+    comments = pages(f"{repo}/pulls/{number}/comments?per_page=100")
+    # This list is scoped to the PR, including its file-level comments and replies.
+    root = next((c for c in comments if c["id"] == comment_id), None)
+    expected_body = assessment_body(
+        result, head, run["id"], run["run_attempt"], run["html_url"]
     )
     if (
-        risk not in ("low", "medium", "high")
-        or severity not in ("none", "minor", "important", "critical")
-        or not isinstance(reason, str)
-        or not 0 < len(reason.strip()) <= 2000
+        root is None
+        or root.get("in_reply_to_id") is not None
+        or root.get("subject_type") != "file"
+        or root["user"]["login"] != "github-actions[bot]"
+        or root["original_commit_id"] != head
+        or root["body"] != expected_body
+        or root["created_at"] != root["updated_at"]
     ):
-        raise ValueError("Invalid assessment")
-    body = (
-        f"**Claude risk assessment · {risk}**\n\n{reason}\n\nHighest finding severity: {severity}.\n\n"
-        f"Reviewed {head} · [review run {run['id']}, attempt {run['run_attempt']}]"
-        f"({run['html_url']}/attempts/{run['run_attempt']})\n\n"
-        "You can add your reasoning on the second line.\n\n"
-        "Reply in this thread with `+1` to agree or `-1` to disagree."
-    )
-    root = next(
-        (
-            c
-            for c in comments
-            if c["user"]["login"] == bot
-            and not c.get("in_reply_to_id")
-            and c["original_commit_id"] == head
-            and c["body"] == body
-            and c["created_at"] == c["updated_at"]
-        ),
-        None,
-    )
-    if root is None:
-        api(
-            f"{repo}/pulls/{number}/comments",
-            payload={
-                "commit_id": head,
-                "path": anchor,
-                "subject_type": "file",
-                "body": body,
-            },
-        )
-        return risk, severity, set()
+        return None
 
-    votes = {}
+    endorsers = set()
     for reply in sorted(comments, key=lambda c: c["id"]):
-        if reply.get("in_reply_to_id") != root["id"] or reply["user"]["type"] != "User":
+        if reply.get("in_reply_to_id") != comment_id or reply["user"]["type"] != "User":
             continue
-        lines = reply["body"].strip().splitlines()
-        if lines and lines[0].strip() in ("+1", "-1"):
-            votes[reply["user"]["login"]] = lines[0].strip()
-    return risk, severity, {login for login, vote in votes.items() if vote == "+1"}
+        login = reply["user"]["login"].lower()
+        first_line = reply["body"].replace("\r\n", "\n").partition("\n")[0]
+        if first_line == "low":
+            endorsers.add(login)
+        else:
+            endorsers.discard(login)
+    return result["risk"], result["highest_severity"], endorsers
 
 
-def evaluate(repo, pr, rules, bot, reviews):
+def evaluate(repo, pr, owners, bot, reviews):
     number = pr["number"]
     head = pr["head"]["sha"]
-    author = pr["user"]["login"]
+    author = pr["user"]["login"].lower()
     path = f"{repo}/pulls/{number}"
     if pr["draft"]:
         return False, "Draft pull request"
+    if (pr["head"]["repo"] or {}).get("full_name") != repo.removeprefix("repos/"):
+        return False, "Fork PRs are ineligible for bot approval"
     files = pages(f"{path}/files?per_page=100")
-    if len(files) != pr["changed_files"]:
+    if not files or len(files) != pr["changed_files"]:
         raise ValueError("Incomplete changed file list")
     paths = {f[k] for f in files for k in ("filename", "previous_filename") if k in f}
-    groups = coverage(paths, rules)
+    result = assessment(repo, number, head, pr["base"]["sha"])
 
-    def logins(owner):
-        if "/" in owner:
-            return members(*owner.split("/"))
-        return {owner}
-
-    owners = [set().union(*(logins(owner) for owner in group)) for group in groups]
-    same_repo = (pr["head"]["repo"] or {}).get("full_name") == repo.removeprefix(
-        "repos/"
-    )
-    result = None
-    comments = []
-    if same_repo:
-        comments = pages(f"{path}/comments?per_page=100")
-        # GitHub review threads need a diff anchor, even for a PR-wide assessment.
-        anchor = next(
-            (f["filename"] for f in files if f.get("status") != "removed"),
-            files[0]["filename"],
-        )
-        result = assessment(
-            repo, number, head, pr["base"]["sha"], bot, anchor, comments
-        )
-
-    approvals, objections = review_votes(reviews, head)
-    print(
-        f"PR #{number}: owner groups {sorted(sorted(group) for group in groups)}, "
-        f"current human approvals {sorted(approvals)}, owner objections {sorted(objections & set.union(*owners))}"
-    )
+    objections = outstanding_change_requests(reviews)
+    print(f"PR #{number}: outstanding change requests from {sorted(objections)}")
     if result is not None:
         risk, severity, endorsers = result
         print(
             f"PR #{number}: risk {risk}, highest finding {severity}, endorsements {sorted(endorsers)}"
         )
-    if all(group & (approvals - {author}) for group in owners):
-        return True, "Independent owners approved all changed paths"
-    if objections & set.union(*owners):
-        return False, "An owner requested changes"
-    if not same_repo:
-        return False, "Independent owner review required for a fork PR"
+    if objections:
+        return False, "A reviewer requested changes"
     protected = sorted(
         p
         for p in paths
@@ -259,30 +190,19 @@ def evaluate(repo, pr, rules, bot, reviews):
         or p.split("/")[-1] == "AGENTS.md"
     )
     if protected:
-        return False, f"Independent owner review required for `{protected[0]}`"
-    if author not in set.intersection(*owners):
-        return (
-            False,
-            "Independent owner review required because the author does not own every changed path",
-        )
+        return False, f"Bot approval is disabled for `{protected[0]}`"
+    if author not in owners:
+        return False, "The author is not in the owner list"
     if result is None:
         return False, "Awaiting a completed Claude assessment for the current changes"
     risk, severity, endorsers = result
     if risk != "low" or severity not in ("none", "minor"):
         return (
             False,
-            f"Independent owner review required (risk: {risk}, highest finding: {severity})",
+            f"Ineligible for bot approval (risk: {risk}, highest finding: {severity})",
         )
-    if not endorsers.intersection(set.union(*owners)):
+    if owners.isdisjoint(endorsers):
         return False, AWAITING_ENDORSEMENT
-    for finding in comments:
-        if (
-            finding["user"]["login"] == "claude[bot]"
-            and finding["original_commit_id"] == head
-            and not finding.get("in_reply_to_id")
-            and not finding["body"].startswith("**Minor**")
-        ):
-            return False, "Blocking or unclassified inline Claude finding"
     dismissed = {
         str(r["id"])
         for r in reviews
@@ -301,7 +221,7 @@ def evaluate(repo, pr, rules, bot, reviews):
         if dismissed - withdrawn:
             return (
                 False,
-                "Bot approval dismissed by a reviewer; independent owner review required",
+                "Bot approval dismissed by a reviewer",
             )
     if not any(
         r["user"]["login"] == bot
@@ -358,13 +278,13 @@ def publish(repo, number, head, slug, conclusion, reason):
         return f"PR #{number} at `{head}`\n\n{reason}\n\n[Open the decision job log on main]({job_url})"
 
     title = {
-        # TODO: Give pending Claude assessments and required independent reviews distinct titles.
-        "neutral": "Awaiting owner approval",
-        "success": "Owner review satisfied",
-        "failure": "Unable to evaluate owner review",
+        # TODO: Distinguish pending assessments from ineligible changes.
+        "neutral": "No bot approval",
+        "success": "Bot approved",
+        "failure": "Unable to evaluate bot approval",
     }[conclusion]
     if reason == AWAITING_ENDORSEMENT:
-        title = "Awaiting author risk endorsement"
+        title = "Awaiting owner risk rating"
 
     if (
         existing
@@ -398,11 +318,10 @@ def publish(repo, number, head, slug, conclusion, reason):
 
 
 def main():
-    org, name = os.environ["GITHUB_REPOSITORY"].split("/")
-    repo = f"repos/{org}/{name}"
+    repo = "repos/" + os.environ["GITHUB_REPOSITORY"]
     slug = os.environ["APP_SLUG"]
     bot = slug + "[bot]"
-    rules = owner_rules(POLICY.read_text(), org)
+    owners = read_owners(POLICY.read_text())
     failed = False
     for entry in pages(f"{repo}/pulls?state=open&base=main&per_page=100"):
         number, head = entry["number"], entry["head"]["sha"]
@@ -417,7 +336,7 @@ def main():
             ):
                 continue
             reviews = pages(f"{path}/reviews?per_page=100")
-            allowed, reason = evaluate(repo, pr, rules, bot, reviews)
+            allowed, reason = evaluate(repo, pr, owners, bot, reviews)
             conclusion = "success" if allowed else "neutral"
         except (
             OSError,

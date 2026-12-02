@@ -594,41 +594,31 @@ Because the merge commit takes its message from the pull request title, that
 title must follow the [conventional commits](#commits) format just like an
 individual commit — otherwise the merge fails validation.
 
-## Testing agent review on this fork
+### Agent review
 
-The test owner is `@mkenigs` for every path. The approval app reads
-[the fork's policy](.github/flox-bot-codeowners) from `main`. Both the head
-and base of the PR for the Claude test must be in `mkenigs/flox`.
+The approval app uses one [list of owners](.github/flox-bot-codeowners)
+from `main` for every path. GitHub uses [.github/CODEOWNERS](.github/CODEOWNERS)
+to request reviews for CLI schema changes.
 
-1. Enable Actions on the fork's Actions tab. Install the
-   [Claude GitHub App](https://github.com/apps/claude) on this fork and set
-   the Actions repository secret `CLAUDE_CODE_OAUTH_TOKEN` for the reviewer.
-2. Register a dedicated approval app under your GitHub account and install
-   it on `mkenigs/flox`. Disable its webhook. Grant repository **Contents**
-   and **Actions** read, and **Pull requests** and **Checks** write.
-   Generate an app private key.
-3. Under Settings → Secrets and variables → Actions, add
-   `AGENT_REVIEW_PRIVATE_KEY` as a repository secret and `AGENT_REVIEW_APP_ID`
-   as a repository variable.
-4. Land the setup on the fork's `main`. Open a non-draft documentation PR
-   as `mkenigs`. The approval app posts Claude's assessment in a file-level
-   review thread. Reply in that thread with `+1` to agree or `-1` to disagree.
-   You can add reasoning on the next line. The latest vote from each owner
-   in the current assessment thread counts. A low-risk assessment with at
-   most minor findings and an owner's endorsement qualifies for bot approval.
-   Workflow or agent policy changes always need independent owner review.
-5. Open **flox-review[bot] decision** under **Checks**. Its summary explains
-   the decision and links to the job on `main` that calculated it. Waiting for a review or an
-   endorsement produces a neutral check. An evaluation error fails the check.
-6. Delete the sole endorsement or reply `-1`. The app should dismiss its own
-   approval. Reply `+1` to restore it. Push a new commit to test that replies
-   on the old assessment cannot approve the new changes. To test independent
-   approval, approve another author's PR as `mkenigs`.
+GitHub Actions posts Claude's risk assessment in a new file-level thread
+for each review attempt and records the comment ID in `assessment.json`.
+Any listed owner, including the author, can reply with exactly `low`, `medium`,
+or `high` on the first line. A justification on a following line is optional. For example:
 
-For merge enforcement, configure a native requirement of one approving review
-and dismiss stale approvals on new commits. Verify that GitHub counts the
-app's approval and permits it to dismiss its own review under the branch's
-review-dismissal rules. Leave the diagnostic check optional and remove any
-old **Flox owner review** required status after configuring the review rule.
-GitHub's approval count accepts any eligible reviewer. The custom ownership
-file only governs the app's decision.
+```text
+low
+The change affects only how the command formats its output.
+```
+
+Each owner’s latest reply to this thread counts. The app approves when the
+author is a listed owner, at least one owner rates the change `low`,
+Claude rates it low and the highest finding is minor or
+lower. Changes to workflows, agent instructions or review policy and PRs
+from forks go through GitHub’s normal human review process. GitHub counts
+human approvals under the repository’s review rules.
+
+Withdrawing the only endorsement withdraws the app's approval. The
+**flox-review[bot] decision** check explains the current decision and links
+to its workflow log. The check stays neutral when the app withholds approval,
+even if GitHub has counted an approving human review.
+Evaluation and publishing errors are visible in GitHub Actions.

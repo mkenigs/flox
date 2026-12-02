@@ -2,10 +2,13 @@ import io
 import json
 import os
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import zipfile
 from unittest.mock import patch
 
 import agent_approval as gate
+import post_risk_thread
 
 
 def review(login, state="APPROVED", sha="head", kind="User"):
@@ -14,7 +17,7 @@ def review(login, state="APPROVED", sha="head", kind="User"):
 
 class ApprovalTest(unittest.TestCase):
     def setUp(self):
-        self.rules = gate.owner_rules("* @org/general\n/schema/ @org/schema", "org")
+        self.owners = gate.read_owners("@Author\n@Maintainer")
         self.pr = {
             "number": 1,
             "head": {"sha": "head", "repo": {"full_name": "org/repo"}},
@@ -36,13 +39,6 @@ class ApprovalTest(unittest.TestCase):
             "pages",
             side_effect=lambda path: responses[path.split("/")[-1].split("?")[0]],
         )
-        self.start_patch(
-            "members",
-            side_effect=lambda org, team: {
-                "general": {"author", "maintainer"},
-                "schema": {"schema-owner"},
-            }[team],
-        )
         self.assessment = self.start_patch(
             "assessment", return_value=("low", "minor", self.endorsers)
         )
@@ -55,27 +51,22 @@ class ApprovalTest(unittest.TestCase):
 
     def allowed(self):
         return gate.evaluate(
-            "repos/org/repo", self.pr, self.rules, "app[bot]", self.reviews
+            "repos/org/repo", self.pr, self.owners, "app[bot]", self.reviews
         )[0]
 
-    def test_rename_needs_owners_on_both_sides(self):
-        self.files[0]["previous_filename"] = "schema/file"
-        self.reviews.extend([review("maintainer"), review("schema-owner", sha="old")])
-        self.assertFalse(self.allowed())
-        self.reviews.extend(
-            [review("schema-owner"), review("schema-owner", "COMMENTED")]
-        )
+    def test_owners_cover_schema_and_cli_changes(self):
+        self.files.append({"filename": "cli/schemas/example.json"})
+        self.pr["changed_files"] = len(self.files)
+        self.endorsers.clear()
+        self.endorsers.add("maintainer")
         self.assertTrue(self.allowed())
-        self.reviews.append(review("schema-owner", "DISMISSED"))
+        self.pr["user"]["login"] = "visitor"
+        self.assertFalse(self.allowed())
+
+    def test_rename_from_protected_path_still_requires_human_review(self):
+        self.files[0]["previous_filename"] = ".github/workflows/example.yml"
         self.assertFalse(self.allowed())
         self.api.assert_not_called()
-
-    def test_personal_owner_can_endorse_without_team_access(self):
-        self.rules = gate.owner_rules("* @author", "author")
-        with patch.object(
-            gate, "members", side_effect=AssertionError("unexpected team lookup")
-        ):
-            self.assertTrue(self.allowed())
 
     def test_endorsed_low_risk_approves_current_head_once(self):
         self.assertTrue(self.allowed())
@@ -85,6 +76,31 @@ class ApprovalTest(unittest.TestCase):
         self.api.assert_called_once()
         self.endorsers.clear()
         self.assertFalse(self.allowed())
+
+    def test_human_approval_cannot_keep_bot_approval_after_risk_increases(self):
+        self.reviews.append(review("maintainer"))
+        self.assertTrue(self.allowed())
+        self.api.assert_called_once()
+        self.api.reset_mock()
+        self.reviews.append(dict(review("app[bot]", kind="Bot"), id=7))
+        self.assessment.return_value = "medium", "none", self.endorsers
+        self.assertFalse(self.allowed())
+        self.api.assert_not_called()
+
+    def test_structured_severity_controls_approval(self):
+        self.findings.append(
+            {
+                "user": {"login": "claude[bot]"},
+                "original_commit_id": "head",
+                "body": "**Critical**",
+            }
+        )
+        self.assessment.return_value = None
+        self.assertFalse(self.allowed())
+        self.api.assert_not_called()
+        self.assessment.return_value = "low", "minor", self.endorsers
+        self.assertTrue(self.allowed())
+        self.api.assert_called_once()
 
     def test_blockers_override_endorsement(self):
         for risk, severity in [
@@ -97,22 +113,31 @@ class ApprovalTest(unittest.TestCase):
                 self.assessment.return_value = risk, severity, self.endorsers
                 self.assertFalse(self.allowed())
         self.assessment.return_value = "low", "minor", self.endorsers
-        self.findings.append(
-            {
-                "user": {"login": "claude[bot]"},
-                "original_commit_id": "head",
-                "body": "**Critical**",
-            }
-        )
-        self.assertFalse(self.allowed())
-        self.findings.clear()
         self.reviews.append(review("maintainer", "CHANGES_REQUESTED"))
         self.assertFalse(self.allowed())
-        self.reviews.clear()
+        self.reviews.append(review("maintainer", "COMMENTED"))
+        self.assertFalse(self.allowed())
+        self.reviews.append(review("maintainer"))
         self.endorsers.clear()
         self.endorsers.add("visitor")
         self.assertFalse(self.allowed())
         self.api.assert_not_called()
+
+    def test_change_requests_from_any_reviewer_block_bot_approval(self):
+        self.reviews.extend([
+            review("visitor", "CHANGES_REQUESTED", sha="old"),
+            review("lint[bot]", "CHANGES_REQUESTED", kind="Bot"),
+            review("visitor", "COMMENTED"),
+            review("maintainer", "APPROVED"),
+        ])
+        self.assertFalse(self.allowed())
+        self.reviews.append(review("visitor", "APPROVED"))
+        self.assertFalse(self.allowed())
+        self.api.assert_not_called()
+        self.reviews.append(review("lint[bot]", "COMMENTED", kind="Bot"))
+        self.assertFalse(self.allowed())
+        self.reviews[1] = review("lint[bot]", "DISMISSED", kind="Bot")
+        self.assertTrue(self.allowed())
 
     def test_only_app_withdrawals_allow_reapproval(self):
         self.reviews.append(dict(review("app[bot]", "DISMISSED", kind="Bot"), id=9))
@@ -127,16 +152,14 @@ class ApprovalTest(unittest.TestCase):
             side_effect=lambda path: (
                 [event]
                 if "/timeline?" in path
-                else self.files
-                if "/files?" in path
-                else []
+                else self.files if "/files?" in path else []
             ),
         ):
             self.assertFalse(self.allowed())
             event["actor"]["login"] = "app[bot]"
             self.assertTrue(self.allowed())
 
-    def test_policy_edits_and_forks_need_independent_review(self):
+    def test_policy_edits_and_forks_are_ineligible_even_with_human_approval(self):
         self.files[0]["filename"] = ".github/flox-bot-codeowners"
         self.assertFalse(self.allowed())
         self.files[0]["filename"] = "cli/file"
@@ -145,22 +168,65 @@ class ApprovalTest(unittest.TestCase):
         self.reviews.extend([review("author"), review("app[bot]", kind="Bot")])
         self.assertFalse(self.allowed())
         self.reviews.append(review("maintainer"))
-        self.assertTrue(self.allowed())
+        self.assertFalse(self.allowed())
+        self.api.assert_not_called()
         self.assertEqual(self.assessment.call_count, 1)
 
 
 class EvidenceTest(unittest.TestCase):
-    def test_only_replies_to_current_unedited_assessment_receive_endorsements(self):
+    def test_thread_poster_captures_id_and_publishes_the_reviewed_head(self):
+        result = {"risk": "low", "highest_severity": "minor", "rationale": "UI only"}
+        pr = {"number": 1, "head": {"sha": "head"}, "base": {"sha": "base"}}
+        with TemporaryDirectory() as tmp:
+            event = Path(tmp) / "event.json"
+            event.write_text(json.dumps({"pull_request": pr}))
+            env = {
+                "GITHUB_EVENT_PATH": str(event),
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_REPOSITORY": "org/repo",
+                "GITHUB_RUN_ID": "7",
+                "GITHUB_RUN_ATTEMPT": "2",
+                "MERGE_BASE": "merge-base",
+                "ASSESSMENT": json.dumps(result),
+                "RUNNER_TEMP": tmp,
+            }
+            with (
+                patch.dict(os.environ, env),
+                patch.object(
+                    post_risk_thread, "diff_anchor", return_value=("gone", "LEFT")
+                ) as anchor,
+                patch.object(post_risk_thread, "api", return_value={"id": 101}) as post,
+            ):
+                post_risk_thread.main()
+            artifact = json.loads((Path(tmp) / "assessment.json").read_text())
+        anchor.assert_called_once_with("merge-base", "head")
+        self.assertEqual(artifact, {**result, "base": "base", "risk_comment_id": 101})
+        self.assertEqual(post.call_args.args, ("repos/org/repo/pulls/1/comments",))
+        payload = post.call_args.kwargs["payload"]
+        body = payload.pop("body")
+        self.assertEqual(
+            payload,
+            {
+                "commit_id": "head",
+                "path": "gone",
+                "side": "LEFT",
+                "subject_type": "file",
+            },
+        )
+        self.assertIn("https://github.com/org/repo/actions/runs/7/attempts/2", body)
+        self.assertIn("Highest finding severity: minor", body)
+        self.assertIn("`low`, `medium`, or `high` on the first line", body.splitlines()[-1])
+        self.assertIn("You can explain your rating on a following line", body.splitlines()[-1])
+
+    def test_only_replies_to_the_recorded_thread_for_this_attempt_count(self):
         base = "a" * 40
         result = {
             "risk": "low",
             "rationale": "Formatting only",
             "highest_severity": "none",
             "base": base,
+            "risk_comment_id": 10,
         }
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as bundle:
-            bundle.writestr("assessment.json", json.dumps(result))
         run = {
             "id": 7,
             "run_attempt": 2,
@@ -170,78 +236,100 @@ class EvidenceTest(unittest.TestCase):
                 {"number": 1, "head": {"sha": "head"}, "base": {"ref": "main"}}
             ],
         }
-        artifact = {"id": 3, "expired": False, "size_in_bytes": len(archive.getvalue())}
-        comments = []
+        root = {
+            "user": {"login": "github-actions[bot]", "type": "Bot"},
+            "id": 10,
+            "created_at": "now",
+            "updated_at": "now",
+            "original_commit_id": "head",
+            "subject_type": "file",
+            "body": gate.assessment_body(result, "head", 7, 2, "url"),
+        }
+        other = dict(root, id=9)
+        vote = {
+            "user": {"login": "owner", "type": "User"},
+            "id": 11,
+            "body": "low\r\nFormatting only",
+            "in_reply_to_id": 9,
+        }
+        comments = [other, root, vote]
+        artifact = {"id": 3, "expired": False, "size_in_bytes": 512}
 
-        def api(path, *, payload=None):
+        def api(path):
             if "workflows/" in path:
                 return {"workflow_runs": [run]}
             if path.endswith(f"/artifacts?name=assessment-1-{run['run_attempt']}"):
                 return {"artifacts": [artifact]}
-            if payload and path.endswith("/pulls/1/comments"):
-                comments.append(
-                    {
-                        "user": {"login": "app[bot]", "type": "Bot"},
-                        "id": len(comments) + 1,
-                        "created_at": "now",
-                        "updated_at": "now",
-                        "original_commit_id": payload["commit_id"],
-                        **payload,
-                    }
-                )
-                return comments[-1]
             self.fail(path)
 
         def read():
-            return gate.assessment(
-                "repos/org/repo", 1, "head", base, "app[bot]", "README.md", comments
-            )
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("assessment.json", json.dumps(result))
+            with patch.object(
+                gate.subprocess, "check_output", return_value=archive.getvalue()
+            ):
+                return gate.assessment("repos/org/repo", 1, "head", base)
+
+        def pr_comments(path):
+            self.assertEqual(path, "repos/org/repo/pulls/1/comments?per_page=100")
+            return comments
 
         with (
             patch.object(gate, "api", side_effect=api),
-            patch.object(gate, "pages", return_value=comments),
-            patch.object(
-                gate.subprocess, "check_output", return_value=archive.getvalue()
-            ),
+            patch.object(gate, "pages", side_effect=pr_comments),
         ):
             self.assertEqual(read(), ("low", "none", set()))
-            self.assertEqual(comments[0]["subject_type"], "file")
-            self.assertEqual(comments[0]["path"], "README.md")
-            self.assertIn(
-                "`+1` to agree or `-1` to disagree",
-                comments[0]["body"].splitlines()[-1],
-            )
-            vote = {
-                "user": {"type": "User", "login": "owner"},
-                "id": 2,
-                "body": "+1",
-                "in_reply_to_id": 42,
-                "created_at": "now",
-                "updated_at": "now",
-            }
-            comments.append(vote)
-            self.assertEqual(read(), ("low", "none", set()))
-            vote["in_reply_to_id"] = comments[0]["id"]
+            vote["in_reply_to_id"] = 10
             self.assertEqual(read(), ("low", "none", {"owner"}))
-            disagreement = {**vote, "id": 3, "body": "-1\nNeeds a migration"}
-            comments.append(disagreement)
-            self.assertEqual(read(), ("low", "none", set()))
-            comments.remove(disagreement)
+            newer = dict(vote, id=12)
+            comments.append(newer)
+            for body in (
+                "medium\nA lock is involved",
+                "high\nThis changes the stored format",
+                "+1",
+                "Low\nFormatting only",
+                " low\nFormatting only",
+                "low \nFormatting only",
+                "\nlow\nFormatting only",
+                "low because this changes formatting",
+            ):
+                with self.subTest(body=body):
+                    newer["body"] = body
+                    self.assertEqual(read(), ("low", "none", set()))
+            for body in ("low", "low\n", "low\n\nFormatting only"):
+                with self.subTest(body=body):
+                    newer["body"] = body
+                    self.assertEqual(read(), ("low", "none", {"owner"}))
+            newer["body"] = "high\nThis changes the stored format"
+            comments.pop()
             self.assertEqual(read(), ("low", "none", {"owner"}))
-            run["run_attempt"] = 3
-            self.assertEqual(read(), ("low", "none", set()))
-            self.assertEqual(read(), ("low", "none", set()))
-            run["run_attempt"] = 2
-            vote["body"] = "-1"
-            self.assertEqual(read(), ("low", "none", set()))
-            vote["body"] = "+1"
-            comments[0]["updated_at"] = "later"
-            self.assertEqual(read(), ("low", "none", set()))
-            self.assertEqual(read(), ("low", "none", set()))
-            run["conclusion"] = "failure"
+
+            for change in [
+                {"original_commit_id": "old"},
+                {"user": {"login": "someone-else"}},
+                {"in_reply_to_id": 9},
+                {"body": "edited"},
+                {"updated_at": "later"},
+                {"subject_type": "line"},
+            ]:
+                with self.subTest(change=change), patch.dict(root, change):
+                    self.assertIsNone(read())
+            with patch.dict(run, run_attempt=3):
+                self.assertIsNone(read())
+            with patch.dict(run, conclusion="failure"):
+                self.assertIsNone(read())
+            with patch.dict(result, rationale="Different rationale"):
+                self.assertIsNone(read())
+            for bad_id in [True, 0, "10", 999]:
+                with (
+                    self.subTest(bad_id=bad_id),
+                    patch.dict(result, risk_comment_id=bad_id),
+                ):
+                    self.assertIsNone(read())
+            comments.remove(root)
             self.assertIsNone(read())
-            run["conclusion"] = "success"
-            run["pull_requests"][0]["head"]["sha"] = "old"
+            del result["risk_comment_id"]
             self.assertIsNone(read())
 
     def test_withdraw_only_bot_approvals(self):
@@ -311,7 +399,7 @@ class EvidenceTest(unittest.TestCase):
                 "conclusion": "neutral",
                 "output": {
                     **check["output"],
-                    "title": "Awaiting author risk endorsement",
+                    "title": "Awaiting owner risk rating",
                 },
                 "details_url": job,
             },
@@ -353,20 +441,21 @@ class EvidenceTest(unittest.TestCase):
             ["repos/org/repo/check-runs", "repos/org/repo/check-runs/7"],
         )
         self.assertEqual(writes[0][1]["conclusion"], "neutral")
-        self.assertEqual(writes[0][1]["output"]["title"], "Awaiting owner approval")
+        self.assertEqual(writes[0][1]["output"]["title"], "No bot approval")
         self.assertEqual(writes[1][1]["conclusion"], "success")
         for (_, payload), job in zip(writes, (first_job, next_job), strict=True):
             self.assertEqual(payload["details_url"], job)
             self.assertIn(
-                f"[Open the decision job log on main]({job})", payload["output"]["summary"]
+                f"[Open the decision job log on main]({job})",
+                payload["output"]["summary"],
             )
 
-        # A check published during the PR-job pilot moves to the main job
+        # A check published by the earlier PR job moves to the main job
         # even when the reason and conclusion are identical.
         checks[-1]["details_url"] = first_job
-        checks[-1]["output"]["summary"] = (
-            f"PR #1 at `head`\n\nOwner approved\n\n[Open the decision job log]({first_job})"
-        )
+        checks[-1]["output"][
+            "summary"
+        ] = f"PR #1 at `head`\n\nOwner approved\n\n[Open the decision job log]({first_job})"
         with (
             patch.dict(os.environ, DECISION_JOB_URL=next_job),
             patch.object(gate, "api", side_effect=api),
@@ -378,9 +467,9 @@ class EvidenceTest(unittest.TestCase):
 
         # Existing checks from before job links were added are updated in place.
         checks[-1]["output"]["summary"] = "PR #1 at `head`\n\nOwner approved"
-        checks[-1]["details_url"] = (
-            "https://github.com/org/repo/actions/runs/11/attempts/1"
-        )
+        checks[-1][
+            "details_url"
+        ] = "https://github.com/org/repo/actions/runs/11/attempts/1"
         with (
             patch.dict(os.environ, DECISION_JOB_URL=next_job),
             patch.object(gate, "api", side_effect=api),
