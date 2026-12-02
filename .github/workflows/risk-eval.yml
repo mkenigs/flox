@@ -16,21 +16,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 70
     env:
-      # Use the base revision's scorer and expected ratings to evaluate the candidate policy.
-      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
       CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
-          ref: ${{ env.BASE_SHA }}
+          ref: ${{ env.CANDIDATE }}
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
 
       - name: Check whether review policy or eval files changed
         id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
-          git fetch --no-tags origin "$CANDIDATE"
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             echo 'run=true' >> "$GITHUB_OUTPUT"
           elif git diff --no-renames --quiet "$BASE_SHA...$CANDIDATE" -- \

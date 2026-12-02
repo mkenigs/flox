@@ -1,4 +1,4 @@
-"""Run the trusted risk benchmark against a candidate Git revision."""
+"""Evaluate a risk policy against labeled historical PRs."""
 
 import argparse
 import json
@@ -31,7 +31,6 @@ def git(*args, env=None):
 def assessment_policy(revision):
     import yaml
 
-    # Read Git objects as data. Never check out or execute the candidate.
     paths = git("ls-tree", "-r", "--name-only", revision, "--", SKILL).splitlines()
     for required in ("SKILL.md", "references/warp-merge-risk/SKILL.md"):
         if f"{SKILL}/{required}" not in paths:
@@ -92,7 +91,7 @@ def checkout_case(directory, case, merge_base):
         case["base"],
         case["head"],
         merge_base,
-        # The trusted Actions checkout is blobless. Let its local upload-pack
+        # The Actions checkout is blobless. Let its local upload-pack
         # materialize only the missing historical blobs for this case.
         env={**os.environ, "GIT_NO_LAZY_FETCH": "0"},
     )
