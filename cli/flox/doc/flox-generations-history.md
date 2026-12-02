@@ -30,11 +30,17 @@ It's also possible to change the current generation by using
 `flox generations history` prints what generation has been the current
 generation over time.
 
+History timestamps use UTC and retain fractional seconds for newly recorded
+operations. Existing entries keep their original precision. The first operation
+that writes history saves the shared generation metadata in version 3. Upgrade
+Flox on every client and the FloxHub service before using this writer with a
+shared environment. Earlier clients cannot read the new metadata.
+
 # OPTIONS
 
 
 `--json`
-:   Render generations as JSON. **Attention:** the output is not guaranteed to be stable.
+:   Render generations as JSON with RFC 3339 timestamp strings. **Attention:** the output is not guaranteed to be stable.
 
 `--no-pager`
 :   Explicitly disable paged output
