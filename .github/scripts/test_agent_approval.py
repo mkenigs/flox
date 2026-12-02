@@ -68,6 +68,13 @@ class ApprovalTest(unittest.TestCase):
         self.assertFalse(self.allowed())
         self.api.assert_not_called()
 
+    def test_fork_owner_can_endorse_schema_changes(self):
+        self.owners = gate.read_owners(gate.POLICY.read_text())
+        self.files[0]["filename"] = "cli/schemas/example.json"
+        self.pr["user"]["login"] = "mkenigs"
+        self.endorsers.add("mkenigs")
+        self.assertTrue(self.allowed())
+
     def test_endorsed_low_risk_approves_current_head_once(self):
         self.assertTrue(self.allowed())
         self.assertEqual(self.api.call_args.kwargs["payload"]["commit_id"], "head")
