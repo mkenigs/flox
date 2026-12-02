@@ -78,20 +78,18 @@ jobs:
             --effort xhigh
             --json-schema '{"type":"object","required":["risk","rationale","highest_severity"],"additionalProperties":false,"properties":{"risk":{"enum":["low","medium","high"]},"rationale":{"type":"string"},"highest_severity":{"enum":["none","minor","important","critical"]}}}'
             --dangerously-skip-permissions
-            --allowedTools "Bash(git diff:*),Bash(git show:*),Bash(gh pr comment:*),mcp__github_inline_comment__*,mcp__github_ci__*"
+            --allowedTools "Bash(git diff:*),Bash(git show:*),Bash(git fetch:*),Bash(gh pr view:*),Bash(gh pr comment:*),mcp__github_inline_comment__*,mcp__github_ci__*"
           plugins: 'superpowers@claude-plugins-official'
           # Progress tracking switches the action to tag mode, which checks out the PR branch.
           track_progress: false
           prompt: |
             Review PR #${{ github.event.pull_request.number }} in ${{ github.repository }}.
 
-            Review the PR's full diff against its base.
+            Review the PR's full diff with `git diff ${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }} --`.
             Use the reviewing-flox-changes skill at
-            .agents/skills/reviewing-flox-changes/SKILL.md.
+            .agents/skills/reviewing-flox-changes/SKILL.md from the checked-out base, including for delegated reviews.
 
-            Use instructions and referenced skills from the checked-out base, including for delegated reviews.
-            Inspect the changes with `git diff ${{ steps.diff.outputs.merge_base }} ${{ github.event.pull_request.head.sha }} --`
-            and proposed files with `git show ${{ github.event.pull_request.head.sha }}:<path>`. Keep the checkout on the base.
+            Use `gh pr view ${{ github.event.pull_request.number }}` for PR context and `git fetch` for additional history as needed.
 
             Reporting requirements:
             - Post each issue as an inline comment on the relevant line using
