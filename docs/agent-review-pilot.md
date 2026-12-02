@@ -25,21 +25,21 @@ The approval workflow reads the same owner file for every path. GitHub’s nativ
 
 The **Flox agent approval** Actions workflow runs on `main` and authenticates as the **`flox-review` GitHub App**. It reads Claude’s assessment from `assessment.json` and owner ratings from the risk assessment thread identified in that file. [Approval workflow](../.github/workflows/agent-approval.yml) · [Approval script](../.github/scripts/agent_approval.py)
 
-For an open PR targeting `main`, bot approval requires every condition below.
+For an open PR targeting `main`, bot approval requires every condition below. The decision check reports the first unmet condition in this order. Risk and finding severity share one message that shows both values.
 
 ```text
-    PR is ready for review and comes from the same repository
-AND the author is listed in .github/flox-bot-codeowners
-AND no changed path is under .github/, .agents/, or .claude/, or named AGENTS.md
+    PR is ready for review
+AND the head branch is in the same repository
 AND no reviewer has an outstanding changes-requested review
+AND no changed path is under .github/, .agents/, or .claude/, or named AGENTS.md
+AND the author is listed in .github/flox-bot-codeowners
 AND a valid, successful assessment covers the current changes
-AND assessment.risk == "low"
-AND assessment.highest_severity is "none" or "minor"
+AND (assessment.risk == "low" AND assessment.highest_severity in {"none", "minor"})
 AND at least one listed owner’s latest reply to risk_comment_id starts with an exact line of "low"
 AND no reviewer has manually dismissed the bot’s approval on this head
 ```
 
-The script submits an approving GitHub review when eligible and withdraws its approval when eligibility is lost. The `flox-review[bot] decision` check links to the Actions log on `main`. It shows success for bot approval, neutral when the bot withholds approval, and failure on an evaluation error. GitHub counts eligible human reviews independently.
+The script submits an approving GitHub review when eligible and withdraws its approval when eligibility is lost. The `flox-review[bot] decision` check links to the Actions log on `main`. It shows success for bot approval, neutral when the bot withholds approval, and failure if the script encounters an error evaluating the PR or withdrawing an approval. GitHub counts eligible human reviews independently.
 
 ## Risk eval and rollout
 
