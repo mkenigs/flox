@@ -80,7 +80,7 @@ impl Show {
 }
 
 fn render_show_versions_json(writer: &mut impl Write, versions: &[PackageBuild]) -> Result<()> {
-    let json = serde_json::to_string_pretty(versions)?;
+    let json = serde_json::to_string_pretty(&versions.first())?;
     writeln!(writer, "{json}")?;
     Ok(())
 }
