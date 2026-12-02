@@ -1,4 +1,4 @@
-"""Evaluate a risk policy against labeled historical PRs."""
+"""Compare candidate risk assessments with withheld human ratings for historical PRs."""
 
 import argparse
 import json
