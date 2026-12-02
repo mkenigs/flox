@@ -560,7 +560,8 @@ fn parse_metadata<'de>(
     #[serde(untagged)]
     enum MetadataVersionCompat {
         V1(compat::AllGenerationsMetadataV1),
-        V2(WithOtherFields<AllGenerationsMetadata>),
+        V2(GenerationMetadataV2),
+        V3(WithOtherFields<AllGenerationsMetadata>),
         VX { version: serde_json::Value },
     }
 
@@ -572,10 +573,9 @@ fn parse_metadata<'de>(
             let migrated: AllGenerationsMetadata = all_generations_metadata_v1.try_into()?;
             migrated.into()
         },
-        MetadataVersionCompat::V2(all_generations_metadata) => all_generations_metadata,
-        MetadataVersionCompat::VX { version }
-            if version == Value::Number(1.into()) || version == Value::Number(2.into()) =>
-        {
+        MetadataVersionCompat::V2(legacy) => legacy.migrate()?,
+        MetadataVersionCompat::V3(metadata) => metadata,
+        MetadataVersionCompat::VX { version } if matches!(version.as_u64(), Some(1..=3)) => {
             Err(GenerationsError::InvalidSchema(version))?
         },
 
@@ -583,6 +583,45 @@ fn parse_metadata<'de>(
     };
 
     Ok(metadata)
+}
+
+/// Version 2 stored whole Unix seconds. Keep each history entry intact while
+/// converting its timestamp so fields written by other clients survive.
+#[derive(Debug, Deserialize)]
+struct GenerationMetadataV2 {
+    #[serde(rename = "version")]
+    _version: Version<2>,
+    total_generations: usize,
+    history: Vec<Value>,
+    #[serde(flatten)]
+    other: BTreeMap<String, Value>,
+}
+
+impl GenerationMetadataV2 {
+    fn migrate(self) -> Result<WithOtherFields<AllGenerationsMetadata>, GenerationsError> {
+        let invalid = || GenerationsError::InvalidSchema(Value::from(2));
+        let history = self
+            .history
+            .into_iter()
+            .map(|mut entry| {
+                let timestamp = entry.get_mut("timestamp").ok_or_else(invalid)?;
+                let date = timestamp
+                    .as_i64()
+                    .and_then(|seconds| DateTime::<Utc>::from_timestamp(seconds, 0))
+                    .ok_or_else(invalid)?;
+                *timestamp = Value::String(date.to_rfc3339());
+                serde_json::from_value(entry).map_err(|_| invalid())
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(WithOtherFields {
+            inner: AllGenerationsMetadata {
+                version: Version,
+                history: History(history),
+                total_generations: self.total_generations,
+            },
+            other: self.other,
+        })
+    }
 }
 
 /// Serializes the generations metadata file to a path
@@ -744,7 +783,7 @@ impl TryFrom<ConcreteEnvironment> for GenerationsEnvironment {
 #[skip_serializing_none]
 pub struct AllGenerationsMetadata {
     /// Schema version of the metadata file
-    version: Version<2>,
+    version: Version<3>,
     history: History,
     total_generations: usize,
 }
@@ -1125,10 +1164,7 @@ pub struct HistorySpec {
     /// Command line args to the command that performed the change
     /// This can be `None` if the change was invoked by a unit test or FloxHub.
     pub command: Option<Vec<String>>,
-    /// Timestamp associated with the change
-    // for consistency with the existing SingleGenerationMetadata
-    #[serde(with = "chrono::serde::ts_seconds")]
-    #[schemars(with = "usize")]
+    /// UTC timestamp of the change, including any fractional seconds.
     pub timestamp: DateTime<Utc>,
 
     // associated generation(s)
@@ -1719,7 +1755,7 @@ mod tests {
                 "author": AUTHOR,
                 "hostname": HOSTNAME,
                 "command": *ARGV.clone(),
-                "timestamp": Utc::now().timestamp(),
+                "timestamp": Utc::now(),
                 "current_generation": "2",
                 "previous_generation": "1",
             }};
@@ -1926,6 +1962,34 @@ mod tests {
         }
 
         #[test]
+        fn editing_v2_history_keeps_unknown_data_and_writes_subsecond_timestamps() {
+            let legacy_entry = json!({
+                "kind": "future-operation", "author": "a", "hostname": "h",
+                "current_generation": "1", "previous_generation": null, "command": null,
+                "timestamp": -1, "extra": [42],
+            });
+            let legacy = json!({
+                "version": 2, "total_generations": 1, "future-field": {"flag": true},
+                "history": [legacy_entry.clone()],
+            });
+            let mut metadata = parse_metadata(legacy).unwrap();
+            let next = DateTime::from_timestamp(10, 123_456_789).unwrap();
+            metadata.add_generation(migration_options(next));
+
+            let written = serde_json::to_value(&metadata).unwrap();
+            let mut first = legacy_entry;
+            first["timestamp"] = json!("1969-12-31T23:59:59Z");
+            assert_eq!(written["history"][0], first);
+            assert_eq!(
+                written["history"][1]["timestamp"],
+                json!("1970-01-01T00:00:10.123456789Z")
+            );
+            assert_eq!(written["future-field"], json!({"flag": true}));
+            assert_eq!(written["version"], json!(3));
+            assert_eq!(parse_metadata(written).unwrap(), metadata);
+        }
+
+        #[test]
         fn parse_v2_invalid() {
             let metadata = json!({
                 "version": 2,
@@ -1941,15 +2005,15 @@ mod tests {
         }
 
         #[test]
-        fn parse_v3_unknown() {
+        fn parse_v4_unknown() {
             let metadata = json!({
-                "version": 3,
+                "version": 4,
             });
             let serialized = serde_json::to_string_pretty(&metadata).unwrap();
             let err = parse_metadata(&mut serde_json::Deserializer::from_str(&serialized))
-                .expect_err("unknown v3 schema should fail to parse");
+                .expect_err("unknown v4 schema should fail to parse");
             assert_eq!(err.to_string(), indoc! {"
-                Environment metadata of version '3' is not supported
+                Environment metadata of version '4' is not supported
 
                 This environment appears to have been modified by a newer version of Flox.
                 Please upgrade to the latest version of Flox and try again."});

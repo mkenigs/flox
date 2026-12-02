@@ -85,6 +85,10 @@ teardown() {
   assert_line "Command:    flox install hello"
   # Regardless of argv[0], we always print 'flox'
   assert_line "Command:    flox generations switch 1"
+
+  run --separate-stderr "$FLOX_BIN" generations history --json
+  assert_success
+  jq -e 'length == 4 and all(.[]; .timestamp | type == "string" and endswith("Z"))' <<< "$output"
 }
 
 @test "activate --generation: works with managed and remote envs" {

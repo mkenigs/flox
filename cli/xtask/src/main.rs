@@ -65,7 +65,7 @@ fn generate_schema(schema_type: SchemaType) -> Result<()> {
         SchemaType::Lockfile => (schemars::schema_for!(Lockfile), "lockfile-v1.schema.json"),
         SchemaType::GenerationsMetadata => (
             schemars::schema_for!(AllGenerationsMetadata),
-            "generations-metadata-v2.schema.json",
+            "generations-metadata-v3.schema.json",
         ),
     };
 
