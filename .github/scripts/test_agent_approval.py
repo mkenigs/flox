@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -183,7 +185,7 @@ class ApprovalTest(unittest.TestCase):
         self.reviews.append(review("maintainer"))
         self.assertFalse(self.allowed())
         self.api.assert_not_called()
-        self.assertEqual(self.assessment.call_count, 1)
+        self.assessment.assert_not_called()
 
 
 class EvidenceTest(unittest.TestCase):
@@ -389,43 +391,6 @@ class EvidenceTest(unittest.TestCase):
             )
             api.assert_called_once_with("pulls/1")
 
-    def test_renames_existing_endorsement_check_without_replacing_its_log(self):
-        job = "https://github.com/org/repo/actions/runs/11/job/101"
-        reason = gate.AWAITING_ENDORSEMENT
-        check = {
-            "id": 7,
-            "external_id": "flox-review-pr-1",
-            "app": {"slug": "app"},
-            "name": "Flox agent review decision",
-            "conclusion": "neutral",
-            "details_url": job,
-            "output": {
-                "title": "Awaiting owner approval",
-                "summary": f"PR #1 at `head`\n\n{reason}\n\n[Open the decision job log on main]({job})",
-            },
-        }
-        with (
-            patch.dict(os.environ, DECISION_JOB_URL="new-job"),
-            patch.object(gate, "api", side_effect=[[{"check_runs": [check]}], {}]) as api,
-        ):
-            gate.publish("repos/org/repo", 1, "head", "app", "neutral", reason)
-        self.assertNotIn("check_name=", api.call_args_list[0].args[0])
-        self.assertEqual(api.call_args.args, ("repos/org/repo/check-runs/7",))
-        self.assertEqual(api.call_args.kwargs["method"], "PATCH")
-        self.assertEqual(
-            api.call_args.kwargs["payload"],
-            {
-                "name": "flox-review[bot] decision",
-                "status": "completed",
-                "conclusion": "neutral",
-                "output": {
-                    "title": reason,
-                    "summary": f"PR #1 at `head`\n\n[Open the decision job log on main]({job})",
-                },
-                "details_url": job,
-            },
-        )
-
     def test_decision_check_is_neutral_idempotent_and_updates_by_app_and_pr(self):
         checks = []
         writes = []
@@ -477,33 +442,139 @@ class EvidenceTest(unittest.TestCase):
                 payload["output"]["summary"],
             )
 
-        # A check published by the earlier PR job moves to the main job
-        # even when the reason and conclusion are identical.
-        checks[-1]["details_url"] = first_job
-        checks[-1]["output"][
-            "summary"
-        ] = f"PR #1 at `head`\n\nOwner approved\n\n[Open the decision job log]({first_job})"
-        with (
-            patch.dict(os.environ, DECISION_JOB_URL=next_job),
-            patch.object(gate, "api", side_effect=api),
-        ):
-            gate.publish(*args, "success", "Owner approved")
-        self.assertEqual(len(writes), 4)
-        self.assertEqual(writes[-1][0], "repos/org/repo/check-runs/7")
-        self.assertEqual(checks[-1]["details_url"], next_job)
 
-        # Existing checks from before job links were added are updated in place.
-        checks[-1]["output"]["summary"] = "PR #1 at `head`\n\nOwner approved"
-        checks[-1][
-            "details_url"
-        ] = "https://github.com/org/repo/actions/runs/11/attempts/1"
+class ReviewScopeTest(unittest.TestCase):
+    def test_push_checks_all_paths_against_base_owners(self):
+        script = Path(__file__).resolve().with_name("agent_review_policy.py")
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "--quiet", tmp], check=True)
+
+            def tree():
+                subprocess.run(["git", "add", "."], cwd=repo, check=True)
+                return subprocess.check_output(
+                    ["git", "write-tree"], cwd=repo, text=True
+                ).strip()
+
+            def eligibility(author, base, head):
+                return subprocess.check_output(
+                    [sys.executable, script],
+                    cwd=repo,
+                    text=True,
+                    env={
+                        **os.environ,
+                        "MERGE_BASE": base,
+                        "HEAD_SHA": head,
+                        "PR_AUTHOR": author,
+                    },
+                ).strip()
+
+            owners = repo / ".github/flox-bot-codeowners"
+            owners.parent.mkdir()
+            owners.write_text("@Owner")
+            protected = repo / ".github/old.yml"
+            protected.write_text("old")
+            base = tree()
+            protected.rename(repo / "moved\nfile")
+            after_rename = tree()
+            (repo / "README.md").write_text("docs")
+            head = tree()
+
+            self.assertEqual(eligibility("OWNER", after_rename, head), "eligible=true")
+            self.assertEqual(
+                eligibility("visitor", after_rename, head), "eligible=false"
+            )
+            self.assertEqual(eligibility("OWNER", base, head), "eligible=false")
+
+    def test_targeted_reconciliation_uses_current_pr_state(self):
+        event = {
+            "workflow_run": {
+                "pull_requests": [
+                    {"number": 7, "head": {"sha": "old"}},
+                    {"number": 7},
+                    {"number": 8},
+                    {"number": 9},
+                ]
+            }
+        }
+        repo = "repos/org/repo"
+        pr = {"state": "open", "base": {"ref": "main"}, "head": {"sha": "current"}}
         with (
-            patch.dict(os.environ, DECISION_JOB_URL=next_job),
-            patch.object(gate, "api", side_effect=api),
+            TemporaryDirectory() as temp,
+            patch.dict(
+                os.environ,
+                GITHUB_REPOSITORY="org/repo",
+                APP_SLUG="bot",
+                GITHUB_EVENT_NAME="workflow_run",
+                GITHUB_EVENT_PATH=f"{temp}/event.json",
+            ),
+            patch.object(gate, "POLICY", Path(temp) / "owners"),
+            patch.object(
+                gate,
+                "api",
+                side_effect=[
+                    pr,
+                    dict(pr, state="closed"),
+                    dict(pr, base={"ref": "other"}),
+                ],
+            ),
+            patch.object(gate, "pages", return_value=[]) as pages,
+            patch.object(gate, "evaluate", return_value=(False, "Awaiting review")),
+            patch.object(gate, "withdraw_approvals") as withdraw,
+            patch.object(gate, "publish") as publish,
         ):
-            gate.publish(*args, "success", "Owner approved")
-        self.assertEqual(writes[-1][0], "repos/org/repo/check-runs/7")
-        self.assertEqual(checks[-1]["details_url"], next_job)
+            Path(os.environ["GITHUB_EVENT_PATH"]).write_text(json.dumps(event))
+            gate.POLICY.write_text("@Owner")
+            self.assertEqual(gate.main(), 0)
+        pages.assert_called_once_with(f"{repo}/pulls/7/reviews?per_page=100")
+        withdraw.assert_called_once_with(
+            f"{repo}/pulls/7", [], "bot[bot]", "current", False, "Awaiting review"
+        )
+        publish.assert_called_once_with(
+            repo, 7, "current", "bot", "neutral", "Awaiting review"
+        )
+
+    def test_unassociated_run_looks_up_its_head_branch(self):
+        run = {
+            "id": 15,
+            "pull_requests": [],
+            "head_branch": "review/cli&docs",
+            "head_repository": {"full_name": "o/r"},
+        }
+        event = {"workflow_run": run}
+        matches = [
+            {"number": 4, "head": {"repo": {"full_name": "o/r"}}},
+            {"number": 9, "head": {"repo": {"full_name": "o/another"}}},
+        ]
+        with patch.object(gate, "pages", return_value=matches) as pages:
+            self.assertEqual(
+                gate.affected_pr_numbers("repos/o/r", "workflow_run", event), [4]
+            )
+            pages.assert_called_once_with(
+                "repos/o/r/pulls?state=open&base=main&per_page=100&head=o%3Areview%2Fcli%26docs"
+            )
+            pages.return_value = []
+            self.assertEqual(
+                gate.affected_pr_numbers("repos/o/r", "workflow_run", event), []
+            )
+            self.assertEqual(pages.call_count, 2)
+
+    def test_only_manual_runs_sweep_open_prs(self):
+        with patch.object(gate, "pages", return_value=[{"number": 4}]) as pages:
+            self.assertEqual(
+                gate.affected_pr_numbers(
+                    "repos/o/r", "workflow_run", {"workflow_run": {"id": 15}}
+                ),
+                [],
+            )
+            self.assertEqual(gate.affected_pr_numbers("repos/o/r", "push", {}), [])
+            pages.assert_not_called()
+            self.assertEqual(
+                gate.affected_pr_numbers("repos/o/r", "workflow_dispatch", {}), [4]
+            )
+            pages.assert_called_once_with(
+                "repos/o/r/pulls?state=open&base=main&per_page=100"
+            )
 
 
 if __name__ == "__main__":

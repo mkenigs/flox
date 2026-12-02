@@ -1,4 +1,8 @@
 name: Claude Code Review
+# The downstream approval job needs the review state to distinguish findings from change requests.
+run-name: >-
+  ${{ github.event_name == 'pull_request_review' &&
+      format('PR #{0} · {1} {2} review', github.event.pull_request.number, github.event.action, github.event.review.state) || '' }}
 
 on:
   pull_request:
@@ -8,7 +12,7 @@ on:
   # the latest assessment on the same commit.
   pull_request_target:
     branches: [main]
-    types: [edited, converted_to_draft, closed]
+    types: [edited, converted_to_draft]
   # Completing this workflow wakes the approval check for human reviews,
   # including reviews on fork PRs where repository secrets are unavailable.
   pull_request_review:
@@ -55,10 +59,21 @@ jobs:
           merge_base=$(git merge-base HEAD "$HEAD_SHA")
           echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
 
+      - name: Check eligibility for a repeat review
+        if: github.event.action == 'synchronize' && hashFiles('.github/scripts/agent_review_policy.py') != ''
+        id: repeat
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          MERGE_BASE: ${{ steps.diff.outputs.merge_base }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/scripts/agent_review_policy.py >> "$GITHUB_OUTPUT"
+
       - name: Install Nix
+        if: github.event.action != 'synchronize' || steps.repeat.outputs.eligible == 'true'
         uses: cachix/install-nix-action@96951a368ba55167b55f1c916f7d416bac6505fe # v31
 
       - name: Run Claude Code Review
+        if: github.event.action != 'synchronize' || steps.repeat.outputs.eligible == 'true'
         id: claude-review
         uses: anthropics/claude-code-action@12531344451323133b0493233c759991ac61da12 # v1.0.174
         with:
@@ -106,7 +121,7 @@ jobs:
               (at most 2000 characters). Report the highest finding severity, or none if there are no findings.
 
       - name: Post the risk assessment and record its comment ID
-        if: github.base_ref == 'main'
+        if: github.base_ref == 'main' && steps.claude-review.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           MERGE_BASE: ${{ steps.diff.outputs.merge_base }}
@@ -114,7 +129,7 @@ jobs:
         run: python3 .github/scripts/post_risk_thread.py
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.base_ref == 'main'
+        if: github.base_ref == 'main' && steps.claude-review.outcome == 'success'
         with:
           name: assessment-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/assessment.json

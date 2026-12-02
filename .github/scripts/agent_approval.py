@@ -8,10 +8,12 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from urllib.parse import quote
+
+from agent_review_policy import POLICY, policy_blocker, read_owners
 
 CHECK_NAME = "flox-review[bot] decision"
 AWAITING_ENDORSEMENT = "Awaiting an owner's low risk rating in the assessment thread"
-POLICY = Path(".github/flox-bot-codeowners")
 
 
 def api(path, *, payload=None, paginate=False, method=None):
@@ -36,13 +38,6 @@ def api(path, *, payload=None, paginate=False, method=None):
 
 def pages(path):
     return [item for page in api(path, paginate=True) for item in page]
-
-
-def read_owners(contents):
-    handles = contents.split()
-    if not handles or not all(re.fullmatch(r"@[A-Za-z0-9-]+", h) for h in handles):
-        raise ValueError("Expected a list of GitHub user handles")
-    return {handle[1:].lower() for handle in handles}
 
 
 def outstanding_change_requests(reviews):
@@ -172,40 +167,29 @@ def assessment(repo, number, head, base):
 def evaluate(repo, pr, owners, bot, reviews):
     number = pr["number"]
     head = pr["head"]["sha"]
-    author = pr["user"]["login"].lower()
     path = f"{repo}/pulls/{number}"
     if pr["draft"]:
         return False, "Draft pull request"
     if (pr["head"]["repo"] or {}).get("full_name") != repo.removeprefix("repos/"):
         return False, "Fork PRs are ineligible for bot approval"
+    objections = outstanding_change_requests(reviews)
+    print(f"PR #{number}: outstanding change requests from {sorted(objections)}")
+    if objections:
+        return False, "A reviewer requested changes"
     files = pages(f"{path}/files?per_page=100")
     if not files or len(files) != pr["changed_files"]:
         raise ValueError("Incomplete changed file list")
     paths = {f[k] for f in files for k in ("filename", "previous_filename") if k in f}
+    blocker = policy_blocker(pr["user"]["login"], owners, paths)
+    if blocker:
+        return False, blocker
     result = assessment(repo, number, head, pr["base"]["sha"])
-
-    objections = outstanding_change_requests(reviews)
-    print(f"PR #{number}: outstanding change requests from {sorted(objections)}")
-    if result is not None:
-        risk, severity, endorsers = result
-        print(
-            f"PR #{number}: risk {risk}, highest finding {severity}, endorsements {sorted(endorsers)}"
-        )
-    if objections:
-        return False, "A reviewer requested changes"
-    protected = sorted(
-        p
-        for p in paths
-        if p.startswith((".github/", ".agents/", ".claude/"))
-        or p.split("/")[-1] == "AGENTS.md"
-    )
-    if protected:
-        return False, f"Bot approval is disabled for `{protected[0]}`"
-    if author not in owners:
-        return False, "The author is not in the owner list"
     if result is None:
         return False, "Awaiting a completed Claude assessment for the current changes"
     risk, severity, endorsers = result
+    print(
+        f"PR #{number}: risk {risk}, highest finding {severity}, endorsements {sorted(endorsers)}"
+    )
     if severity not in ("none", "minor"):
         return False, f"{severity.capitalize()} review finding blocks bot approval"
     if risk != "low":
@@ -283,29 +267,22 @@ def publish(repo, number, head, slug, conclusion, reason):
         None,
     )
 
-    def summary(job_url, *, legacy=False):
-        link = f"[Open the decision job log on main]({job_url})"
-        parts = [f"PR #{number} at `{head}`", link]
-        if legacy:
-            parts.insert(1, reason)
-        return "\n\n".join(parts)
+    if (
+        existing
+        and existing["conclusion"] == conclusion
+        and existing["output"]["title"] == reason
+    ):
+        return
 
     job_url = os.environ["DECISION_JOB_URL"]
-    if existing and existing["conclusion"] == conclusion:
-        previous_url = existing["details_url"]
-        previous = existing["output"]
-        if previous["title"] == reason and previous["summary"] == summary(previous_url):
-            if existing["name"] == CHECK_NAME:
-                return
-            job_url = previous_url
-        elif previous["summary"] == summary(previous_url, legacy=True):
-            # Moving the same decision from the summary to the title keeps its log.
-            job_url = previous_url
+    summary = (
+        f"PR #{number} at `{head}`\n\n[Open the decision job log on main]({job_url})"
+    )
     payload = {
         "name": CHECK_NAME,
         "status": "completed",
         "conclusion": conclusion,
-        "output": {"title": reason, "summary": summary(job_url)},
+        "output": {"title": reason, "summary": summary},
         "details_url": job_url,
     }
     if existing:
@@ -321,24 +298,54 @@ def publish(repo, number, head, slug, conclusion, reason):
         )
 
 
+def affected_pr_numbers(repo, event_name, event):
+    open_prs = f"{repo}/pulls?state=open&base=main&per_page=100"
+    if event_name == "workflow_dispatch":
+        return [pr["number"] for pr in pages(open_prs)]
+    if event_name != "workflow_run":
+        return []
+
+    run = event["workflow_run"]
+    associated = run.get("pull_requests")
+    if associated:
+        return sorted({pr["number"] for pr in associated})
+
+    head_repo = (run.get("head_repository") or {}).get("full_name")
+    branch = run.get("head_branch")
+    if head_repo and branch:
+        owner = head_repo.split("/", 1)[0]
+        head = quote(f"{owner}:{branch}", safe="")
+        matches = [
+            pr["number"]
+            for pr in pages(f"{open_prs}&head={head}")
+            if (pr["head"]["repo"] or {}).get("full_name", "").lower()
+            == head_repo.lower()
+        ]
+        if matches:
+            return matches
+    print(f"No open PR targeting main found for workflow run {run['id']}.")
+    return []
+
+
 def main():
     repo = "repos/" + os.environ["GITHUB_REPOSITORY"]
     slug = os.environ["APP_SLUG"]
     bot = slug + "[bot]"
     owners = read_owners(POLICY.read_text())
     failed = False
-    for entry in pages(f"{repo}/pulls?state=open&base=main&per_page=100"):
-        number, head = entry["number"], entry["head"]["sha"]
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    for number in affected_pr_numbers(repo, os.environ["GITHUB_EVENT_NAME"], event):
         path = f"{repo}/pulls/{number}"
-        reviews = None
         try:
             pr = api(path)
-            if (
-                pr["state"] != "open"
-                or pr["head"]["sha"] != head
-                or pr["base"]["ref"] != "main"
-            ):
-                continue
+        except subprocess.CalledProcessError:
+            failed = True
+            continue
+        if pr["state"] != "open" or pr["base"]["ref"] != "main":
+            continue
+        head = pr["head"]["sha"]
+        reviews = None
+        try:
             reviews = pages(f"{path}/reviews?per_page=100")
             allowed, reason = evaluate(repo, pr, owners, bot, reviews)
             conclusion = "success" if allowed else "neutral"

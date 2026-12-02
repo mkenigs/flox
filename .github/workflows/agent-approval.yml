@@ -1,7 +1,8 @@
 name: Flox agent approval
 on:
-  push:
-    branches: [main]
+  # Scanning all open PRs on every main push is costly. If a merge changes
+  # approval rules or a PR's merge base, its decision waits for the next PR
+  # event or a manual reconciliation.
   workflow_dispatch:
   # Run on main so only the app's decision check is attached to the PR head.
   workflow_run:
@@ -13,14 +14,19 @@ permissions:
 
 jobs:
   reconcile:
+    # Each Claude inline finding creates both a comment and a COMMENTED review.
+    # The completed assessment already accounts for both.
     if: |
       github.ref == 'refs/heads/main' &&
-      (github.event.action != 'requested' || github.event.workflow_run.event == 'pull_request')
-    # Each run reads current GitHub state for all open PRs, so a newer pending
-    # run also covers events coalesced while another reconciliation is running.
+      (github.event.action != 'requested' || github.event.workflow_run.event == 'pull_request') &&
+      (github.event.workflow_run.actor.login != 'claude[bot]' ||
+        (github.event.workflow_run.event != 'pull_request_review_comment' &&
+          !(github.event.workflow_run.event == 'pull_request_review' &&
+            endsWith(github.event.workflow_run.display_title, ' · submitted commented review'))))
+    # Serialize approval writes, including sweeps, and keep pending PR events.
     concurrency:
       group: flox-agent-approval
-      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
