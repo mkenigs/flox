@@ -109,7 +109,7 @@ See the [installation guide](https://flox.dev/docs/install-flox/install/?utm_sou
 $ flox init                        # Create an environment in your project
 ⚡︎ Created environment 'my-project' (aarch64-darwin)
 
-$ flox install python3 nodejs      # Install packages (any combination of tools)
+$ flox install python3 nodejs      # Install Python and Node.js in the environment
 ✔ 'python3', 'nodejs' installed to environment 'my-project'
 
 $ flox activate                    # Enter the environment
